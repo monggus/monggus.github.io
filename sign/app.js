@@ -560,14 +560,78 @@ function textInput(f, body) {
   return () => { f.text = input.value.trim() || null; };
 }
 
+/** 서명 필기구. 앱(SignPen)과 이름을 맞춘다. 고른 것은 이 브라우저에만 기억한다. */
+const PENS = [
+  { id: "fountain", label: "만년필" },
+  { id: "ballpoint", label: "볼펜" },
+  { id: "felt", label: "사인펜" },
+];
+function savedPen() {
+  try { const v = localStorage.getItem("seogyeol.pen"); if (PENS.some((p) => p.id === v)) return v; } catch {}
+  return "fountain";
+}
+
+/** 한 획을 그린다. 점은 [x, y, 시각, 필압]. */
+function drawStroke(c, s, scale) {
+  const pts = s.pts;
+  c.strokeStyle = "#111"; c.fillStyle = "#111"; c.lineCap = "round"; c.lineJoin = "round";
+  if (pts.length === 1) {
+    const r = (s.pen === "ballpoint" ? 1.2 : s.pen === "felt" ? 2.6 : 2) * scale;
+    c.beginPath(); c.arc(pts[0][0], pts[0][1], r, 0, Math.PI * 2); c.fill();
+    return;
+  }
+  if (s.pen !== "fountain") {
+    c.lineWidth = (s.pen === "ballpoint" ? 2.2 : 5) * scale;
+    c.beginPath();
+    pts.forEach(([x, y], i) => {
+      if (i === 0) c.moveTo(x, y);
+      else { const [a, b] = pts[i - 1]; c.quadraticCurveTo(a, b, (a + x) / 2, (b + y) / 2); }
+    });
+    c.stroke();
+    return;
+  }
+  // 만년필: 느리게 그을수록, 펜촉 각도(45°)와 엇갈릴수록 굵어진다. 굵기는 이웃과 섞어 매끄럽게 잇는다.
+  const widths = pts.map((p, i) => {
+    if (i === 0) return 3 * scale;
+    const [x0, y0, t0] = pts[i - 1], [x1, y1, t1] = p;
+    const dist = Math.hypot(x1 - x0, y1 - y0);
+    const speed = dist / Math.max(t1 - t0, 1) / scale;           // 화면 pt/ms
+    const nib = 0.55 + 0.45 * Math.abs(Math.sin(Math.atan2(y1 - y0, x1 - x0) - Math.PI / 4));
+    const press = p[3] > 0 && p[3] !== 0.5 ? 0.6 + p[3] : 1;      // 손가락은 0.5 로 와서 무시한다
+    return Math.min(7, Math.max(1.4, (5.2 - speed * 2.2) * nib * press)) * scale;
+  });
+  const smooth = widths.map((w, i) => (widths[Math.max(0, i - 1)] + w * 2 + widths[Math.min(widths.length - 1, i + 1)]) / 4);
+  for (let i = 1; i < pts.length; i++) {
+    const [a, b] = pts[i - 1], [x, y] = pts[i];
+    const pa = i > 1 ? [(pts[i - 2][0] + a) / 2, (pts[i - 2][1] + b) / 2] : [a, b];
+    c.lineWidth = smooth[i];
+    c.beginPath(); c.moveTo(pa[0], pa[1]); c.quadraticCurveTo(a, b, (a + x) / 2, (b + y) / 2); c.stroke();
+  }
+}
+
 function padInput(f, body) {
+  let pen = savedPen();
+  const pens = document.createElement("div");
+  pens.className = "pens"; pens.setAttribute("role", "radiogroup"); pens.setAttribute("aria-label", "필기구");
+  for (const p of PENS) {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = p.label; b.dataset.pen = p.id;
+    b.setAttribute("role", "radio");
+    b.addEventListener("click", () => {
+      pen = p.id;
+      try { localStorage.setItem("seogyeol.pen", pen); } catch {}
+      for (const other of pens.children) other.setAttribute("aria-checked", String(other.dataset.pen === pen));
+    });
+    b.setAttribute("aria-checked", String(p.id === pen));
+    pens.append(b);
+  }
   const pad = document.createElement("canvas");
   pad.className = "pad";
   pad.setAttribute("aria-label", "여기에 서명해 주십시오");
   const hint = document.createElement("p");
   hint.className = "hint";
   hint.textContent = "손가락이나 마우스로 서명해 주십시오.";
-  body.append(pad, hint);
+  body.append(pens, pad, hint);
   const ctx = pad.getContext("2d");
   let scale = 1, strokes = [], current = null;
 
@@ -576,21 +640,11 @@ function padInput(f, body) {
     pad.width = pad.clientWidth * scale; pad.height = pad.clientHeight * scale;
     redraw();
   };
-  const line = (c, pts) => {
-    c.lineWidth = 3 * scale; c.lineCap = "round"; c.lineJoin = "round"; c.strokeStyle = "#111";
-    c.beginPath();
-    pts.forEach(([x, y], i) => {
-      if (i === 0) c.moveTo(x, y);
-      else { const [a, b] = pts[i - 1]; c.quadraticCurveTo(a, b, (a + x) / 2, (b + y) / 2); }
-    });
-    if (pts.length === 1) c.lineTo(pts[0][0] + .1, pts[0][1]);
-    c.stroke();
-  };
-  const redraw = () => { ctx.clearRect(0, 0, pad.width, pad.height); strokes.forEach((s) => line(ctx, s)); };
-  const at = (e) => { const r = pad.getBoundingClientRect(); return [(e.clientX - r.left) * scale, (e.clientY - r.top) * scale]; };
+  const redraw = () => { ctx.clearRect(0, 0, pad.width, pad.height); strokes.forEach((s) => drawStroke(ctx, s, scale)); };
+  const at = (e) => { const r = pad.getBoundingClientRect(); return [(e.clientX - r.left) * scale, (e.clientY - r.top) * scale, e.timeStamp, e.pressure ?? 0]; };
 
-  pad.addEventListener("pointerdown", (e) => { pad.setPointerCapture(e.pointerId); current = [at(e)]; strokes.push(current); redraw(); sync(); });
-  pad.addEventListener("pointermove", (e) => { if (current) { current.push(at(e)); redraw(); } });
+  pad.addEventListener("pointerdown", (e) => { pad.setPointerCapture(e.pointerId); current = { pen, pts: [at(e)] }; strokes.push(current); redraw(); sync(); });
+  pad.addEventListener("pointermove", (e) => { if (current) { current.pts.push(at(e)); redraw(); } });
   const up = () => { current = null; sync(); };
   pad.addEventListener("pointerup", up);
   pad.addEventListener("pointercancel", up);
@@ -604,15 +658,16 @@ function padInput(f, body) {
 
   return () => {
     // 그린 곳만 잘라 투명 PNG 로 만든다
-    const xs = strokes.flat().map((p) => p[0]), ys = strokes.flat().map((p) => p[1]);
-    const m = 8 * scale;
+    const all = strokes.flatMap((s) => s.pts);
+    const xs = all.map((p) => p[0]), ys = all.map((p) => p[1]);
+    const m = 10 * scale;
     const x0 = Math.max(0, Math.min(...xs) - m), y0 = Math.max(0, Math.min(...ys) - m);
     const x1 = Math.min(pad.width, Math.max(...xs) + m), y1 = Math.min(pad.height, Math.max(...ys) + m);
     const out = document.createElement("canvas");
     out.width = Math.max(1, x1 - x0); out.height = Math.max(1, y1 - y0);
     const c = out.getContext("2d");
     c.translate(-x0, -y0);
-    strokes.forEach((s) => line(c, s));
+    strokes.forEach((s) => drawStroke(c, s, scale));
     f.image = out.toDataURL("image/png").split(",")[1];
   };
 }
