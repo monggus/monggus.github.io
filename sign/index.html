@@ -31,20 +31,22 @@
   </div>
 </header>
 
-<main id="pages"></main>
+<section id="intro" class="flow" hidden></section>
+
+<main id="pages" hidden></main>
+
+<section id="form" class="flow" hidden></section>
 
 <section id="notice" class="notice" role="status"><div class="spinner"></div><p>문서를 여는 중입니다</p></section>
 
 <footer id="bar" hidden>
   <div class="bar-row"><span id="who"></span><span id="progress"></span></div>
-  <div id="consent-row" hidden>
-    <label class="consent"><input type="checkbox" id="consent" autocomplete="off"><span>문서를 읽었고, 전자적으로 서명하는 데 동의합니다. 서명 시각과 IP·브라우저 정보가 기록에 남습니다.</span></label>
-  </div>
+  <p id="consent-text" class="consent-text" hidden>문서를 읽었고, 전자적으로 서명하는 데 동의합니다. 서명 시각과 IP·브라우저 정보가 기록에 남습니다.</p>
   <div class="bar-actions">
-    <button id="decline" class="ghost" type="button">거절</button>
-    <button id="next" class="primary" type="button">다음 칸으로</button>
-    <button id="finish" class="primary" type="button" hidden disabled>서명 완료</button>
+    <button id="next" class="primary" type="button">서명하기</button>
+    <button id="finish" class="primary" type="button" hidden>동의하고 서명 완료</button>
   </div>
+  <button id="decline" class="link" type="button">서명 거절</button>
 </footer>
 
 <dialog id="input">

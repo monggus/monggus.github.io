@@ -30,10 +30,20 @@ let token = params.get("t") ?? "";
 let linkSecret = null, accessCode = "", proof = null;
 
 let cryptoKey, envelopeId, signerId, manifest, docHash, manifestRev = 0, rosterMode = false;
-let isRoster = false;       // 명단 문서: 공유 링크든 개인 링크든 다른 사람의 줄을 보여 주지 않는다
+let isRoster = false;       // 명단 문서: 명단 표는 보여 주지 않고 안내와 서명만 받는다
+let isVote = false;         // 의결서: 문서를 확인한 뒤 가결·부결을 고르고 서명한다
 let pendingName = null;     // 빈 줄에 쓸 이름. 명단에 없는 분이 입력한 이름
 let mine = [];              // 내 칸. {spec, text, image(base64), el}
+let mineFor = null;         // mine 을 만든 서명자. 사람이 바뀌면 다시 만든다
+let docUrl = null, docReady = null, expiresAt = null;
 const state = { focus: null };
+const readManifest = async (sealed) => JSON.parse(new TextDecoder().decode(await decrypt(fromB64(sealed), `manifest:${envelopeId}`)));
+function node(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
 
 // MARK: 암호
 
@@ -122,7 +132,7 @@ function iconNode(name) {
 }
 
 function notice(mark, title, text) {
-  $("pages").hidden = true; $("bar").hidden = true;
+  $("pages").hidden = true; $("bar").hidden = true; $("intro").hidden = true; $("form").hidden = true;
   const box = $("notice");
   box.hidden = false;
   box.classList.remove("entry");
@@ -202,15 +212,16 @@ async function openEnvelope() {
         { name: "AES-GCM", iv: sealed.subarray(0, 12), additionalData: utf8.encode(`wrap:${envelopeId}:${signerId ?? "group"}`) }, wrap, sealed.subarray(12));
       cryptoKey = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
     }
-    if (opened.state === "roster") {
-      manifest = JSON.parse(new TextDecoder().decode(await decrypt(fromB64(opened.manifest), `manifest:${envelopeId}`)));
-      document.title = `${manifest.title} · 서결`;
-      return showRoster(opened);
-    }
-    manifest = JSON.parse(new TextDecoder().decode(await decrypt(fromB64(opened.manifest), `manifest:${envelopeId}`)));
+    manifest = await readManifest(opened.manifest);
     document.title = `${manifest.title} · 서결`;
+    isVote = manifest.kind === "vote";
+    if (isVote) $("decline").hidden = true;    // 반대는 부결로 표시한다
+    if (opened.state === "roster") return showRoster(opened);
     if (opened.state === "signed") return showSigned(opened.signed_at, opened.final_url);
-    await openDocument(opened.doc_url);
+    expiresAt = opened.expires_at;
+    docUrl = opened.doc_url;
+    if (isRoster) return showForm();           // 본인 링크로 온 명단: 표 없이 바로 서명
+    showIntro();
   } catch (e) {
     showProblem(e instanceof Problem ? e.code : e.name === "OperationError" ? "bad_link" : "server_error");
   }
@@ -223,8 +234,8 @@ function showRoster(opened) {
   $("decline").hidden = true;
   const coded = opened.coded === true;
   const box = notice("list", manifest.title, coded
-    ? `${manifest.from}님의 참석 명단입니다. 이름과 보안코드를 입력해 주십시오.`
-    : `${manifest.from}님의 참석 명단입니다. 이름을 입력해 서명해 주십시오.`);
+    ? `${manifest.from}님의 참석 확인 요청입니다. 이름과 보안코드를 입력해 주십시오.`
+    : `${manifest.from}님의 참석 확인 요청입니다. 이름을 입력해 주십시오.`);
   const brand = document.createElement("img");
   brand.src = "./icon-180.png"; brand.alt = ""; brand.className = "brand-mark";
   box.firstChild.replaceWith(brand);
@@ -250,9 +261,10 @@ function showRoster(opened) {
     const spin = document.createElement("div"); spin.className = "spinner"; box.append(spin);
     try {
       // 명단이 바뀌었을 수 있으니 방금 받은 최신 칸으로 서명한다
-      manifest = JSON.parse(new TextDecoder().decode(await decrypt(fromB64(fresh.manifest), `manifest:${envelopeId}`)));
+      manifest = await readManifest(fresh.manifest);
       manifestRev = fresh.rev ?? 0;
-      await openDocument(fresh.doc_url);
+      docUrl = fresh.doc_url; expiresAt = fresh.expires_at;
+      showForm();
     } catch (e) { showProblem(e instanceof Problem ? e.code : "server_error"); }
   };
   const norm = (t) => t.normalize("NFC").replace(/\s+/g, "").toLowerCase();
@@ -282,7 +294,7 @@ function showRoster(opened) {
     go.disabled = true; extra.replaceChildren(); info.textContent = "";
     try {
       const fresh = await api({ action: "open" });
-      const latest = JSON.parse(new TextDecoder().decode(await decrypt(fromB64(fresh.manifest), `manifest:${envelopeId}`)));
+      const latest = await readManifest(fresh.manifest);
       const status = new Map(fresh.signers.map((p) => [p.id, p.status]));
       const typed = nameInput.value.trim();
       const same = latest.signers.filter((p) => !p.blank && status.has(p.id) && norm(p.name) === norm(typed));
@@ -318,6 +330,7 @@ function showRoster(opened) {
   codeInput?.addEventListener("input", () => { codeInput.value = codeInput.value.replace(/\D/g, "").slice(0, 6); refresh(); });
   for (const input of [nameInput, codeInput]) input?.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) check(); });
   go.addEventListener("click", check);
+  if (manifest.note) box.append(node("p", "note", manifest.note));
   box.append(nameInput);
   if (codeInput) box.append(codeInput);
   box.append(go, info, extra);
@@ -360,11 +373,10 @@ async function fetchBytes(url) {
   return new Uint8Array(await res.arrayBuffer());
 }
 
-async function openDocument(url) {
-  const pdfBytes = await decrypt(await fetchBytes(url), `doc:${envelopeId}`);
-  docHash = hex(await crypto.subtle.digest("SHA-256", pdfBytes));
-  if (docHash !== manifest.doc_sha256) throw new Problem("tampered");
-
+/** 내 칸을 준비한다. 이름·날짜처럼 알 수 있는 값은 미리 채운다. */
+function ensureMine() {
+  if (mineFor === signerId) return;
+  mineFor = signerId;
   const me = manifest.signers.find((s) => s.id === signerId);
   const today = new Date();
   const todayText = `${today.getFullYear()}년 ${today.getMonth() + 1}월 ${today.getDate()}일`;
@@ -375,37 +387,91 @@ async function openDocument(url) {
     text: spec.kind === "name" ? (me?.blank ? pendingName : me?.name) : spec.kind === "email" ? (me?.email || null) : spec.kind === "date" ? todayText : null,
     el: null,
   }));
+}
 
-  $("title").textContent = manifest.title;
-  $("from").textContent = `${manifest.from}님의 서명 요청`;
-  $("who").textContent = me?.blank ? (pendingName ?? "이름을 입력해 주십시오") : (me?.name ?? "");
-  $("consent").checked = false;
-  $("top").hidden = false;
-  $("notice").hidden = true;
-  $("pages").hidden = false;   // 코드 입력 화면을 거쳐 오면 숨겨져 있다
-  $("bar").hidden = false;
+const myName = () => { const me = manifest.signers.find((s) => s.id === signerId); return (me?.blank ? pendingName : me?.name) ?? ""; };
 
+/** 문서를 받아 복호화하고, 보낸 문서와 같은지 확인한다 */
+async function loadDocument() {
+  const pdfBytes = await decrypt(await fetchBytes(docUrl), `doc:${envelopeId}`);
+  docHash = hex(await crypto.subtle.digest("SHA-256", pdfBytes));
+  if (docHash !== manifest.doc_sha256) throw new Problem("tampered");
   // pdf.js 는 받은 버퍼를 워커로 넘기므로 복사본을 준다
   const lib = await loadPdf();
-  const doc = await lib.getDocument({
+  return lib.getDocument({
     data: pdfBytes.slice(), isEvalSupported: false, cMapUrl: "./cmaps/", cMapPacked: true, standardFontDataUrl: "./standard_fonts/",
   }).promise;
-  await layoutPages(doc);
+}
+
+function showOnly(id) {
+  for (const part of ["intro", "pages", "form", "notice"]) $(part).hidden = part !== id;
+  $("bar").hidden = id !== "pages";
+  window.scrollTo(0, 0);
+}
+
+// MARK: 안내
+
+/** 첫 화면: 누가 무엇을 요청했는지 먼저 보여 준다. 그동안 문서를 뒤에서 받아 둔다. */
+function showIntro() {
+  ensureMine();
+  docReady = loadDocument();
+  docReady.catch(() => {});     // 누르기 전의 실패는 눌렀을 때 안내한다
+  const box = $("intro");
+  box.replaceChildren();
+  const brand = node("img", "hero-mark"); brand.src = "./icon-180.png"; brand.alt = "";
+  const card = node("dl", "card facts");
+  const row = (label, value) => { if (value) card.append(node("dt", null, label), node("dd", null, value)); };
+  row(isVote ? "안건" : "문서", manifest.title);
+  row(isVote ? "위원" : "받는 분", myName() && `${myName()}님`);
+  if (expiresAt) { const d = new Date(expiresAt); row("기한", `${d.getFullYear()}년 ${d.getMonth() + 1}월 ${d.getDate()}일까지`); }
+  const steps = node("ol", "steps");
+  for (const t of isVote ? ["안건 확인", "의결·서명", "완료"] : ["문서 확인", "서명", "완료"]) steps.append(node("li", null, t));
+  const go = node("button", "primary", isVote ? "안건 확인하기" : "문서 확인하기");
+  go.type = "button";
+  go.addEventListener("click", async () => {
+    go.disabled = true; go.textContent = "문서를 여는 중입니다";
+    try { await showDocument(await docReady); }
+    catch (e) { showProblem(e instanceof Problem ? e.code : "server_error"); }
+  });
+  box.append(brand, node("h1", null, `${manifest.from}님이 ${isVote ? "의결" : "서명"}을 요청했습니다`), card);
+  if (manifest.note) box.append(node("p", "note", manifest.note));
+  box.append(steps, go);
+  $("top").hidden = true;
+  showOnly("intro");
+}
+
+// MARK: 문서
+
+async function showDocument(doc) {
+  $("title").textContent = manifest.title;
+  $("from").textContent = `${manifest.from}님의 ${isVote ? "의결" : "서명"} 요청`;
+  $("who").textContent = myName() ? `${myName()}님` : "";
+  $("top").hidden = false;
+  showOnly("pages");
+  if (!$("pages").childElementCount) {
+    if (isVote) {
+      // 다른 위원의 의결서는 보여 주지 않는다. 본인 것과 안건만 보인다.
+      const others = new Set(manifest.fields.filter((f) => f.signer !== signerId).map((f) => f.page));
+      const own = new Set(mine.map((f) => f.spec.page));
+      await layoutPages(doc, $("pages"), (p) => own.has(p) || !others.has(p), false);
+    } else {
+      await layoutPages(doc, $("pages"), () => true, true);
+    }
+  }
   refreshBar();
+  if (isVote) return;
   // 서명할 곳이 뒤쪽 쪽에 있어도 바로 찾게 첫 칸으로 데려간다
   const first = mine.find((f) => !satisfied(f));
   if (first) focusField(first);
 }
 
-// MARK: 페이지
-
-async function layoutPages(doc) {
-  const host = $("pages");
+async function layoutPages(doc, host, wanted, withFields) {
   const painter = new IntersectionObserver((entries) => {
     for (const e of entries) if (e.isIntersecting) { painter.unobserve(e.target); e.target.paint(); }
   }, { rootMargin: "600px" });
 
   for (let n = 1; n <= doc.numPages; n++) {
+    if (!wanted(n - 1)) continue;
     const page = await doc.getPage(n);
     const base = page.getViewport({ scale: 1 });   // 회전과 크롭을 반영한 보이는 크기
     const box = document.createElement("div");
@@ -422,41 +488,10 @@ async function layoutPages(doc) {
       canvas.height = Math.round(viewport.height);
       await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
     };
-    // 명단은 다른 사람의 줄을 가린다. 줄마다 띠를 두르면 어수선하니 이어진 줄을 흰 여백 하나로 합친다.
-    if (isRoster) for (const block of hiddenBlocks(n - 1)) box.append(block);
-    for (const f of mine.filter((m) => m.spec.page === n - 1)) box.append(makeField(f));
+    if (withFields) for (const f of mine.filter((m) => m.spec.page === n - 1)) box.append(makeField(f));
     host.append(box);
     painter.observe(box);
   }
-}
-
-/** 이 쪽에서 가릴 영역. 본인 줄을 사이에 두고 위아래로 나뉜다. */
-function hiddenBlocks(page) {
-  const own = mine.filter((m) => m.spec.page === page).map((m) => m.spec);
-  const crosses = (top, bottom) => own.some((m) => top < m.y + m.h && m.y < bottom);
-  const rows = manifest.fields
-    .filter((f) => f.page === page && f.signer !== signerId && f.kind === "signature" && !crosses(f.y, f.y + f.h))
-    .sort((a, b) => a.y - b.y);
-  const spans = [];
-  for (const f of rows) {
-    const last = spans[spans.length - 1];
-    // 줄 사이 선까지 덮어 한 덩어리로 잇되, 사이에 본인 줄이 있으면 끊는다
-    if (last && !crosses(last.bottom, f.y)) last.bottom = Math.max(last.bottom, f.y + f.h);
-    else spans.push({ top: f.y, bottom: f.y + f.h });
-  }
-  // 선의 끊긴 조각이 남지 않게 살짝 넓힌다. 맨 아래 덩어리는 표의 마지막 선까지 덮는다.
-  const lowest = rows.length ? Math.max(...rows.map((f) => f.y + f.h)) : 0;
-  const ownBelow = (y) => own.some((m) => m.y >= y);
-  return spans.map((span) => {
-    const top = span.top - 0.0014;
-    const bottom = span.bottom + (span.bottom >= lowest && !ownBelow(span.bottom) ? 0.0045 : 0.0014);
-    const block = document.createElement("div");
-    block.className = "row-mask";
-    block.style.top = `${top * 100}%`;
-    block.style.height = `${(bottom - top) * 100}%`;
-    if (bottom - top > 0.06) block.textContent = "다른 참석자 정보는 표시되지 않습니다";
-    return block;
-  });
 }
 
 function makeField(f) {
@@ -502,12 +537,23 @@ function paintField(f) {
 }
 
 function refreshBar() {
+  if (isVote) {
+    $("progress").textContent = "";
+    $("next").hidden = false; $("next").textContent = "의결하기";
+    $("finish").hidden = true; $("consent-text").hidden = true;
+    return;
+  }
   const left = mine.filter((f) => !satisfied(f));
   $("progress").textContent = `${mine.length - left.length}/${mine.length}칸`;
   $("next").hidden = left.length === 0;
+  if (left.length) {
+    // 다음에 할 일을 버튼에 적는다
+    const next = left.includes(state.focus) ? state.focus : left[0];
+    const what = next.spec.kind === "signature" ? "서명하기" : `${fieldTitle(next.spec)} 입력하기`;
+    $("next").textContent = left.length > 1 ? `${what} · ${left.length}곳 남음` : what;
+  }
   $("finish").hidden = left.length > 0;
-  $("consent-row").hidden = left.length > 0;
-  $("finish").disabled = !$("consent").checked;
+  $("consent-text").hidden = left.length > 0;
 }
 
 function focusField(f) {
@@ -518,13 +564,12 @@ function focusField(f) {
 }
 
 $("next").addEventListener("click", () => {
+  if (isVote) return showForm();
   const left = mine.filter((f) => !satisfied(f));
   if (!left.length) return refreshBar();
-  // 보고 있는 칸이 비어 있으면 바로 입력을 연다. 눌러야 할 곳을 찾아 헤매지 않게 한다.
-  if (left.includes(state.focus)) return openInput(state.focus);
-  focusField(left[0]);
+  // 한 번 누르면 다음 빈 칸으로 가서 바로 입력을 연다. 눌러야 할 곳을 찾아 헤매지 않게 한다.
+  openInput(left.includes(state.focus) ? state.focus : left[0]);
 });
-$("consent").addEventListener("change", refreshBar);
 
 // MARK: 입력
 
@@ -609,7 +654,8 @@ function drawStroke(c, s, scale) {
   }
 }
 
-function padInput(f, body) {
+/** 서명 그림판. 대화상자와 간편 서명 화면이 함께 쓴다. */
+function makePad(onChange) {
   let pen = savedPen();
   const pens = document.createElement("div");
   pens.className = "pens"; pens.setAttribute("role", "radiogroup"); pens.setAttribute("aria-label", "필기구");
@@ -627,15 +673,13 @@ function padInput(f, body) {
   }
   const pad = document.createElement("canvas");
   pad.className = "pad";
+  pad.setAttribute("role", "img");
   pad.setAttribute("aria-label", "여기에 서명해 주십시오");
-  const hint = document.createElement("p");
-  hint.className = "hint";
-  hint.textContent = "손가락이나 마우스로 서명해 주십시오.";
-  body.append(pens, pad, hint);
   const ctx = pad.getContext("2d");
   let scale = 1, strokes = [], current = null;
 
   const size = () => {
+    if (!pad.clientWidth) return;
     scale = window.devicePixelRatio || 1;
     pad.width = pad.clientWidth * scale; pad.height = pad.clientHeight * scale;
     redraw();
@@ -643,33 +687,51 @@ function padInput(f, body) {
   const redraw = () => { ctx.clearRect(0, 0, pad.width, pad.height); strokes.forEach((s) => drawStroke(ctx, s, scale)); };
   const at = (e) => { const r = pad.getBoundingClientRect(); return [(e.clientX - r.left) * scale, (e.clientY - r.top) * scale, e.timeStamp, e.pressure ?? 0]; };
 
-  pad.addEventListener("pointerdown", (e) => { pad.setPointerCapture(e.pointerId); current = { pen, pts: [at(e)] }; strokes.push(current); redraw(); sync(); });
+  pad.addEventListener("pointerdown", (e) => {
+    // 화면에 나타나기 전에 만들어졌거나 폭이 바뀌었으면 그리기 전에 크기를 맞춘다
+    if (!strokes.length && pad.width !== Math.round(pad.clientWidth * (window.devicePixelRatio || 1))) size();
+    pad.setPointerCapture(e.pointerId); current = { pen, pts: [at(e)] }; strokes.push(current); redraw(); onChange();
+  });
+  // 그리는 손짓을 브라우저가 글자 선택·길게 누르기로도 받으면, 그 뒤의 첫 누름이 선택을 푸는 데 쓰여 버튼이 반응하지 않는다
+  pad.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
   pad.addEventListener("pointermove", (e) => { if (current) { current.pts.push(at(e)); redraw(); } });
-  const up = () => { current = null; sync(); };
+  const up = () => { current = null; onChange(); };
   pad.addEventListener("pointerup", up);
   pad.addEventListener("pointercancel", up);
-  const sync = () => { $("input-ok").disabled = strokes.length === 0; };
+  requestAnimationFrame(size);
 
+  return {
+    nodes: [pens, pad],
+    isEmpty: () => strokes.length === 0,
+    clear: () => { strokes = []; redraw(); onChange(); },
+    /** 그린 곳만 잘라 투명 PNG 로 만든다 */
+    png: () => {
+      const all = strokes.flatMap((s) => s.pts);
+      const xs = all.map((p) => p[0]), ys = all.map((p) => p[1]);
+      const m = 10 * scale;
+      const x0 = Math.max(0, Math.min(...xs) - m), y0 = Math.max(0, Math.min(...ys) - m);
+      const x1 = Math.min(pad.width, Math.max(...xs) + m), y1 = Math.min(pad.height, Math.max(...ys) + m);
+      const out = document.createElement("canvas");
+      out.width = Math.max(1, x1 - x0); out.height = Math.max(1, y1 - y0);
+      const c = out.getContext("2d");
+      c.translate(-x0, -y0);
+      strokes.forEach((s) => drawStroke(c, s, scale));
+      return out.toDataURL("image/png").split(",")[1];
+    },
+  };
+}
+
+function padInput(f, body) {
+  const pad = makePad(() => { $("input-ok").disabled = pad.isEmpty(); });
+  const hint = document.createElement("p");
+  hint.className = "hint";
+  hint.textContent = "손가락이나 마우스로 서명해 주십시오.";
+  body.append(...pad.nodes, hint);
   const clear = $("input-clear");
   clear.hidden = false;
-  clear.onclick = () => { strokes = []; redraw(); sync(); };
-  requestAnimationFrame(size);
+  clear.onclick = pad.clear;
   $("input-ok").disabled = true;
-
-  return () => {
-    // 그린 곳만 잘라 투명 PNG 로 만든다
-    const all = strokes.flatMap((s) => s.pts);
-    const xs = all.map((p) => p[0]), ys = all.map((p) => p[1]);
-    const m = 10 * scale;
-    const x0 = Math.max(0, Math.min(...xs) - m), y0 = Math.max(0, Math.min(...ys) - m);
-    const x1 = Math.min(pad.width, Math.max(...xs) + m), y1 = Math.min(pad.height, Math.max(...ys) + m);
-    const out = document.createElement("canvas");
-    out.width = Math.max(1, x1 - x0); out.height = Math.max(1, y1 - y0);
-    const c = out.getContext("2d");
-    c.translate(-x0, -y0);
-    strokes.forEach((s) => drawStroke(c, s, scale));
-    f.image = out.toDataURL("image/png").split(",")[1];
-  };
+  return () => { f.image = pad.png(); };
 }
 
 /** 이름으로 도장 모양을 만든다(앱의 StampMaker 와 같은 배치: 오른쪽 위부터 세로로) */
@@ -700,13 +762,14 @@ function stampInput(f, body) {
   const me = manifest.signers.find((s) => s.id === signerId);
   const input = document.createElement("input");
   input.type = "text"; input.maxLength = 8; input.value = pendingName ?? me?.name ?? ""; input.placeholder = "도장에 새길 이름";
+  input.setAttribute("aria-label", "도장에 새길 이름");
   const preview = document.createElement("canvas");
   preview.className = "stamp-preview";
   const hint = document.createElement("p");
   hint.className = "hint";
   hint.textContent = "이름으로 만든 도장 이미지이며, 등록 인감이 아닙니다.";
   body.append(input, preview, hint);
-  const sync = () => { $("input-ok").disabled = !drawStamp(preview, input.value); };
+  const sync = () => { const ok = drawStamp(preview, input.value); if (dialog.open) $("input-ok").disabled = !ok; };
   input.addEventListener("input", sync);
   sync();
   return () => { f.image = preview.toDataURL("image/png").split(",")[1]; };
@@ -733,7 +796,7 @@ const fieldShape = (f) => [f.id, f.page, f.x, f.y, f.w, f.h, f.kind, f.required]
 async function catchUp() {
   const fresh = await api({ action: "open" });
   if (!fresh.manifest) return false;
-  const latest = JSON.parse(new TextDecoder().decode(await decrypt(fromB64(fresh.manifest), `manifest:${envelopeId}`)));
+  const latest = await readManifest(fresh.manifest);
   const shape = (m) => m.fields.filter((f) => f.signer === signerId).map(fieldShape).sort().join("\n");
   if (!shape(latest) || shape(latest) !== shape(manifest)) return false;
   manifest = latest;
@@ -746,7 +809,7 @@ async function moveToAnotherBlank() {
   if (!manifest.signers.find((p) => p.id === signerId)?.blank) return false;
   const fresh = await api({ action: "open" });
   if (!fresh.signers) return false;
-  const latest = JSON.parse(new TextDecoder().decode(await decrypt(fromB64(fresh.manifest), `manifest:${envelopeId}`)));
+  const latest = await readManifest(fresh.manifest);
   const left = new Set(fresh.signers.filter((s) => s.status !== "signed").map((s) => s.id));
   const key = (spec) => `${spec.kind}|${spec.label ?? ""}|${spec.required}`;
   const wanted = mine.map((f) => key(f.spec)).sort().join("\n");
@@ -764,9 +827,14 @@ async function moveToAnotherBlank() {
 
 const CONSENT = "문서를 읽었고, 전자적으로 서명하는 데 동의합니다. 서명 시각과 IP·브라우저 정보가 기록에 남습니다.";
 
-$("finish").addEventListener("click", async () => {
-  if (!$("consent").checked || mine.some((f) => !satisfied(f))) return;
-  const button = $("finish");
+$("finish").addEventListener("click", () => {
+  if (mine.some((f) => !satisfied(f))) return;
+  submit($("finish"));
+});
+
+/** 누르는 것이 곧 동의다. 동의 문구는 버튼 바로 위에 보이고, 서명과 함께 기록된다. */
+async function submit(button) {
+  const label = button.textContent;
   button.disabled = true; button.textContent = "보내는 중…";
   try {
     // 칸 id 와 서명자가 바뀔 수 있어 보낼 때마다 새로 봉한다
@@ -793,32 +861,168 @@ $("finish").addEventListener("click", async () => {
     const code = e instanceof Problem ? e.code : "server_error";
     if (code === "network" || code === "server_error" || code === "code_locked") {
       // 입력을 잃지 않고 다시 시도할 수 있게 둔다
-      button.disabled = false; button.textContent = "서명 완료";
+      button.disabled = false; button.textContent = label;
       alert(code === "code_locked"
         ? "링크가 잠겼습니다. 보낸 사람에게 잠금 해제를 요청한 뒤 다시 눌러 주십시오. 입력 내용은 유지됩니다."
         : "전송하지 못했습니다. 입력 내용은 유지되니 연결을 확인하고 다시 눌러 주십시오.");
     } else if (code === "already_signed" && rosterMode) {
-      // 빈 줄은 여러 사람이 동시에 고를 수 있다. 막다른 안내 대신 명단으로 돌아갈 길을 준다.
-      const box = notice("alert", "이미 서명된 줄입니다", "명단을 다시 열어 확인해 주십시오.");
+      // 빈 줄은 여러 사람이 동시에 고를 수 있다. 막다른 안내 대신 처음으로 돌아갈 길을 준다.
+      const box = notice("alert", "이미 서명된 줄입니다", "처음부터 다시 진행해 주십시오.");
       const b = document.createElement("button");
-      b.type = "button"; b.className = "primary"; b.textContent = "명단 다시 열기";
+      b.type = "button"; b.className = "primary"; b.textContent = "다시 열기";
       b.addEventListener("click", () => location.reload());
       box.append(b);
       $("top").hidden = true;
     } else showProblem(code);
   }
-});
+}
+
+// MARK: 간편 서명
+// 명단과 의결서는 문서 위의 칸을 찾아 누르게 하지 않는다. 필요한 것만 한 화면에 모아 받고, 값은 보낸 사람의 문서 칸에 들어간다.
+
+function showForm() {
+  ensureMine();
+  if (!docHash) docHash = manifest.doc_sha256;   // 명단은 표를 받지 않는다. 설명서에 든 원본 해시로 어느 문서에 서명하는지 남긴다.
+  const host = $("form");
+  host.replaceChildren();
+  const name = myName();
+  const checks = [];      // 채워지지 않았으면 [그 자리의 요소, 안내]를 돌려준다
+  const info = node("p", "form-info"); info.setAttribute("role", "status");
+
+  if (isVote) {
+    $("top").hidden = false;
+  } else {
+    $("top").hidden = true;
+    const brand = node("img", "hero-mark"); brand.src = "./icon-180.png"; brand.alt = "";
+    host.append(brand, node("h1", null, manifest.title), node("p", "lead", `${manifest.from}님의 참석 확인 요청`));
+    if (manifest.note) host.append(node("p", "note", manifest.note));
+    const extra = materialPages();
+    if (extra.length) host.append(materialButton(extra));
+  }
+
+  const card = node("section", "card");
+  if (name) card.append(node("h2", null, `${name}님`));
+  card.append(node("p", "lead", isVote ? "의견을 선택하고 서명해 주십시오." : "서명하시면 참석 명단에 기록됩니다."));
+
+  const choices = mine.filter((f) => f.spec.choice);
+  if (choices.length) {
+    const group = node("div", "choices"); group.setAttribute("role", "radiogroup"); group.setAttribute("aria-label", "의결");
+    for (const f of choices) {
+      const b = node("button", null, fieldTitle(f.spec));
+      b.type = "button"; b.setAttribute("role", "radio"); b.setAttribute("aria-checked", String(f.text === "true"));
+      b.addEventListener("click", () => {
+        for (const other of choices) other.text = other === f ? "true" : "false";
+        [...group.children].forEach((c, i) => c.setAttribute("aria-checked", String(choices[i] === f)));
+        info.textContent = "";
+      });
+      group.append(b);
+    }
+    card.append(group);
+    checks.push(() => (choices.some((f) => f.text === "true") ? null : [group, "의견을 선택해 주십시오."]));
+  }
+
+  for (const f of mine) {
+    if (f.spec.choice) continue;
+    const title = fieldTitle(f.spec) + (f.spec.required ? "" : "(선택)");
+    if (f.spec.kind === "checkbox") {
+      const row = node("label", "check-row");
+      const box = document.createElement("input"); box.type = "checkbox"; box.checked = f.text === "true";
+      box.addEventListener("change", () => { f.text = box.checked ? "true" : "false"; });
+      row.append(box, node("span", null, title));
+      card.append(row);
+      checks.push(() => (satisfied(f) ? null : [row, `${fieldTitle(f.spec)} 항목을 확인해 주십시오.`]));
+    } else if (f.spec.kind === "stamp") {
+      const block = node("div", "form-field");
+      block.append(node("span", "form-label", title));
+      const commit = stampInput(f, block);
+      card.append(block);
+      checks.push(() => { if (block.querySelector("input").value.trim()) commit(); else f.image = null; return satisfied(f) ? null : [block, "도장에 새길 이름을 입력해 주십시오."]; });
+    } else if (isImage(f.spec.kind)) {
+      const block = node("div", "form-field");
+      const head = node("div", "form-head");
+      const clear = node("button", "link", "지우기"); clear.type = "button"; clear.hidden = true;
+      head.append(node("span", "form-label", title), clear);
+      const pad = makePad(() => { clear.hidden = pad.isEmpty(); info.textContent = ""; });
+      clear.addEventListener("click", pad.clear);
+      block.append(head, ...pad.nodes);
+      card.append(block);
+      checks.push(() => { f.image = pad.isEmpty() ? null : pad.png(); return satisfied(f) ? null : [block, `${fieldTitle(f.spec)}을 그려 주십시오.`]; });
+    } else if (f.spec.kind === "date" || (f.text && f.spec.kind !== "text")) {
+      // 날짜와 이미 아는 이름·이메일은 묻지 않는다
+    } else {
+      const block = node("label", "form-field");
+      const input = document.createElement("input");
+      input.type = f.spec.kind === "email" ? "email" : "text"; input.maxLength = 200; input.value = f.text ?? "";
+      input.setAttribute("aria-label", fieldTitle(f.spec));
+      if (f.spec.kind === "name") input.autocomplete = "name";
+      block.append(node("span", "form-label", title), input);
+      card.append(block);
+      checks.push(() => { f.text = input.value.trim() || null; return satisfied(f) ? null : [block, `${fieldTitle(f.spec)} 항목을 입력해 주십시오.`]; });
+    }
+  }
+  host.append(card);
+
+  const go = node("button", "primary", isVote ? "동의하고 제출" : "동의하고 서명 완료");
+  go.type = "button";
+  go.addEventListener("click", () => {
+    let missing;
+    try { missing = checks.map((c) => c()).find(Boolean); }
+    catch (e) { info.textContent = "입력을 확인하지 못했습니다. 서명을 지우고 다시 그려 주십시오."; console.error(e); return; }
+    if (missing) {
+      info.textContent = missing[1];
+      missing[0].scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    info.textContent = "";
+    submit(go);
+  });
+  host.append(node("p", "consent-text", CONSENT), info, go);
+  if (isVote) {
+    const back = node("button", "link", "문서 다시 보기"); back.type = "button";
+    back.addEventListener("click", () => { showOnly("pages"); });
+    host.append(back);
+  }
+  showOnly("form");
+}
+
+/** 명단에 함께 붙인 회의 자료. 칸이 하나도 없는 쪽만 해당하고, 명단 표가 있는 쪽은 보여 주지 않는다. */
+function materialPages() {
+  if (!Number.isInteger(manifest.pages) || !docUrl) return [];
+  const used = new Set(manifest.fields.map((f) => f.page));
+  return [...Array(manifest.pages).keys()].filter((p) => !used.has(p));
+}
+
+function materialButton(pages) {
+  const wrap = node("div", "material");
+  const b = node("button", "ghost", `회의 자료 보기 · ${pages.length}쪽`); b.type = "button";
+  b.addEventListener("click", async () => {
+    b.disabled = true; b.textContent = "자료를 여는 중입니다";
+    try {
+      const doc = await loadDocument();
+      b.remove();
+      await layoutPages(doc, wrap, (p) => pages.includes(p), false);
+    } catch (e) {
+      b.disabled = false; b.textContent = "회의 자료를 열지 못했습니다. 다시 시도";
+    }
+  });
+  wrap.append(b);
+  return wrap;
+}
 
 function showSigned(at, finalUrl, offerNext = false, rosterDone = false) {
   $("top").hidden = true;
   const when = at ? new Date(at).toLocaleString("ko-KR") : "";
+  const voted = isVote ? mine.find((f) => f.spec.choice && f.text === "true") : null;
   // 명단이 끝난 뒤 공유 링크를 연 사람은 서명했는지 알 수 없다. 서명을 마쳤다고 말하지 않는다.
-  const box = notice("check", rosterDone ? "완성된 명단입니다" : "서명이 완료되었습니다", rosterDone
+  const title = rosterDone ? "완성된 명단입니다" : isVote ? "의결서가 제출되었습니다" : isRoster ? "참석 서명이 완료되었습니다" : "서명이 완료되었습니다";
+  const box = notice("check", title, rosterDone
     ? "서명이 종료된 문서입니다. 완성본을 내려받을 수 있습니다."
     : finalUrl
     ? "모든 서명이 완료되었습니다. 완성본을 내려받아 보관해 주십시오."
+    : isVote
+    ? `${voted ? `'${fieldTitle(voted.spec)}' 의견으로 ` : ""}${when}에 기록되었습니다. 이 창은 닫으셔도 됩니다.`
     : isRoster
-    ? `${when}에 기록되었습니다.`
+    ? `${when}에 기록되었습니다. 이 창은 닫으셔도 됩니다.`
     : `${when}에 기록되었습니다. 모든 서명이 완료되면 이 링크에서 완성본을 받을 수 있습니다.`);
   if (finalUrl) {
     const b = document.createElement("button");
